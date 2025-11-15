@@ -1,0 +1,349 @@
+# 1. Importer les bibliothèques nécessaires
+import pandas as pd
+import pickle
+from sklearn.preprocessing import LabelEncoder
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import train_test_split
+
+# 2. Charger le fichier CSV
+data = pd.read_csv('ev_battery_charging_data.csv')
+
+# 3. Ajouter la colonne Timestamp
+start_time = pd.Timestamp('2024-01-01 00:00:00')
+data['Timestamp'] = [start_time + pd.Timedelta(hours=i) for i in range(len(data))]
+
+# --- Ajout de Minutes_Elapsed en minutes écoulées depuis le début
+data['Minutes_Elapsed'] = (data['Timestamp'] - data['Timestamp'].min()).dt.total_seconds() / 60
+
+# 4. Créer la colonne SoH
+data['SoH'] = 100 - data['Degradation Rate (%)']
+data.drop(columns=['Degradation Rate (%)'], inplace=True)
+
+# 5. Sélectionner les features
+features = [
+    'SOC (%)',
+    'Voltage (V)',
+    'Current (A)',
+    'Battery Temp (°C)',
+    'Charging Duration (min)',
+    'Charging Mode',
+    'Battery Type',
+    'Charging Cycles',
+    'Minutes_Elapsed'
+]
+
+X = data[features].copy()
+y = data['SoH']
+
+# 6. Encoder les variables catégorielles
+le_mode = LabelEncoder()
+le_type = LabelEncoder()
+X['Charging Mode'] = le_mode.fit_transform(X['Charging Mode'])
+X['Battery Type'] = le_type.fit_transform(X['Battery Type'])
+
+# 7. Split data
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+# 8. Entraîner le modèle
+model = RandomForestRegressor(
+    n_estimators=100,
+    random_state=42,
+    n_jobs=-1,
+    max_depth=6
+)
+
+model.fit(X_train, y_train)
+
+
+# Trier les données par Charging Cycles
+data_sorted = data.sort_values(by='Charging Cycles')
+data_sorted['SoH Degradation'] = data_sorted['SoH'].diff()  # Différence entre les SoH successifs
+data_sorted = data_sorted.dropna(subset=['SoH Degradation'])
+# Filtrer les données pour éliminer les variations très faibles de SoH
+threshold_degradation = 1.0  # Augmenter le seuil à 1 % pour exclure les petites dégradations
+data_sorted_filtered = data_sorted[abs(data_sorted['SoH Degradation']) > threshold_degradation]
+# Calcul du taux moyen de dégradation par cycle sur les données filtrées
+average_degradation_rate = data_sorted_filtered['SoH Degradation'].mean()
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+# 1. Sélectionner les 72 dernières heures (observées)
+observed_data = data.iloc[:48].copy()
+
+# 2. Préparer les features pour la prédiction
+features = [
+    'SOC (%)',
+    'Voltage (V)',
+    'Current (A)',
+    'Battery Temp (°C)',
+    'Charging Duration (min)',
+    'Charging Mode',
+    'Battery Type',
+    'Charging Cycles',
+    'Minutes_Elapsed'
+]
+
+# Encoder les variables catégorielles comme à l'entraînement
+X_input = observed_data[features].copy()
+X_input['Charging Mode'] = le_mode.transform(X_input['Charging Mode'])
+X_input['Battery Type'] = le_type.transform(X_input['Battery Type'])
+
+# Dernière ligne observée
+last_row = X_input.iloc[-1].copy()
+
+timestamps = observed_data['Timestamp'].tolist()
+soh_series = observed_data['SoH'].tolist()
+
+
+# Préparer la ligne forecastée 1h plus tard
+last_row['Minutes_Elapsed'] += 60
+last_row['SOC (%)'] = max(0, min(100, last_row['SOC (%)'] - np.random.uniform(2, 5)))
+last_row['Current (A)'] += np.random.normal(0, 0.5)
+last_row['Battery Temp (°C)'] += np.random.normal(0, 0.3)
+last_row['Charging Cycles'] += 1
+
+X_forecast = last_row.to_frame().T
+
+# Prédiction (pas besoin de scaler ici, si tu n'en avais pas utilisé)
+y_pred = model.predict(X_forecast)[0]
+
+# Timestamp de la prédiction
+forecast_time = timestamps[-1] + pd.Timedelta(hours=1)
+
+# --------- ⬇️ Tracer les courbes ⬇️ ---------
+
+plt.figure(figsize=(12, 6))
+
+# 1ère ligne d'observation : de 0 à 24h
+plt.plot(timestamps[:24], soh_series[:24], label='Observation 0-24h', color='blue', marker='o')
+
+# 2ème ligne d'observation : de 24h à 48h
+plt.plot(timestamps[24:], soh_series[24:], label='Observation 24-48h', color='green', marker='o')
+
+# Ligne de prévision (1h après la 48e heure)
+plt.plot([forecast_time], [y_pred], label='Prévision +1h', color='red', marker='o')
+
+# Ligne verticale marquant le début du forecast
+plt.axvline(x=forecast_time, color='red', linestyle='--', label='Début forecast')
+
+plt.title('SoH Observé (2 lignes) + Prévision à +1h')
+plt.xlabel('Temps')
+plt.ylabel('State of Health (%)')
+plt.legend()
+plt.grid(True)
+plt.xticks(rotation=45)
+plt.tight_layout()
+plt.show
+
+soh_threshold = 70
+# Réutiliser le taux de dégradation moyen calculé plus tôt
+if abs(average_degradation_rate) < 0.01:
+    print("La dégradation est trop faible pour estimer la RLU du SoH prédit.")
+    rlu_cycles = float('inf')
+else:
+    rlu_cycles = (y_pred - soh_threshold) / abs(average_degradation_rate)
+
+
+print(f"Prédiction SoH dans 1 heure : {y_pred:.2f}%")
+print(f"RLU estimée : {rlu_cycles:.0f} cycles restants")
+# Import necessary libraries
+import pandas as pd
+import numpy as np
+from sklearn.preprocessing import MinMaxScaler
+import tensorflow as tf
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import Dense, Dropout
+from tensorflow.keras.regularizers import l2
+from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+
+# Load and prepare data
+data = pd.read_csv('ev_battery_charging_data.csv')  # Replace with your data source
+
+# Generate sequential timestamps (assuming hourly data)
+start_time = pd.Timestamp('2024-01-01 00:00:00')
+data['Timestamp'] = [start_time + pd.Timedelta(hours=i) for i in range(len(data))]
+data = data.sort_values('Timestamp').reset_index(drop=True)
+
+# Define features and target
+features = data[['Voltage (V)', 'Current (A)', 'Battery Temp (°C)',
+                 'Ambient Temp (°C)', 'Charging Duration (min)', 
+                 'Degradation Rate (%)', 'Efficiency (%)']]
+target = data['SOC (%)']
+
+# Time-based train-test split (last 20% as test set)
+split_idx = int(len(data) * 0.8)
+X_train, X_test = features.iloc[:split_idx], features.iloc[split_idx:]
+y_train, y_test = target.iloc[:split_idx], target.iloc[split_idx:]
+
+# Normalize features
+scaler = MinMaxScaler()
+X_train_scaled = scaler.fit_transform(X_train)
+X_test_scaled = scaler.transform(X_test)
+
+# Build DNN model
+model = Sequential([
+    Dense(512, activation='relu', input_shape=(X_train_scaled.shape[1],), kernel_regularizer=l2(1e-4)),
+    Dropout(0.2),
+    Dense(256, activation='relu', kernel_regularizer=l2(0.001)),
+    Dropout(0.3),
+    Dense(128, activation='relu'),
+    Dense(1)
+])
+
+# Compile and train
+model.compile(optimizer=tf.keras.optimizers.Adam(learning_rate=0.001),
+              loss=tf.keras.losses.Huber(),
+              metrics=['mae'])
+
+early_stopping = EarlyStopping(monitor='val_loss', patience=20, restore_best_weights=True)
+reduce_lr = ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=5, min_lr=1e-6)
+
+history = model.fit(X_train_scaled, y_train, 
+                    validation_split=0.3, 
+                    epochs=170, 
+                    batch_size=32,
+                    verbose=2,
+                    callbacks=[early_stopping, reduce_lr])
+
+# Evaluate and predict
+loss, mae = model.evaluate(X_test_scaled, y_test, verbose=0)
+print(f'Test Loss: {loss:.4f}, Test MAE: {mae:.4f}')
+y_pred = model.predict(X_test_scaled)
+
+# Prepare results dataframe
+results_df = pd.DataFrame({
+    'Timestamp': data.iloc[split_idx:]['Timestamp'].reset_index(drop=True),
+    'Actual_SOC': y_test.values,
+    'Forecast_SOC': y_pred.flatten()
+})
+
+# Get observed data (last 48 hours of TRAINING set)
+observed = data.iloc[split_idx-48:split_idx]
+
+# Get forecast data (first prediction in TEST set)
+forecast_time = results_df['Timestamp'].iloc[0]
+forecast_value = results_df['Forecast_SOC'].iloc[0]
+
+# Create visualization
+plt.figure(figsize=(14, 7))
+ax = plt.gca()
+
+# Plot observed data
+plt.plot(observed['Timestamp'], observed['SOC (%)'],
+         'o-', color='#1f77b4', linewidth=2, markersize=6,
+         label='Observed SOC (48h)', alpha=0.9)
+
+# Plot forecast point
+plt.scatter(forecast_time, forecast_value, s=150, zorder=4,
+           edgecolor='#ff7f0e', facecolor='none', linewidth=2.5,
+           label='1-Hour Forecast (±2%)')
+
+# Style adjustments
+ax.xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m-%d %H:%M'))
+ax.xaxis.set_major_locator(mdates.HourLocator(interval=12))
+plt.xlim(observed['Timestamp'].iloc[0] - pd.Timedelta(hours=2),
+         forecast_time + pd.Timedelta(hours=2))
+plt.ylim(-5, 105)
+
+# Critical zone shading
+plt.fill_between(observed['Timestamp'], 20, 0, 
+                 color='red', alpha=0.07, label='Critical Zone (<20%)')
+plt.fill_between(observed['Timestamp'], 80, 100, 
+                 color='green', alpha=0.07, label='High SOC Zone (>80%)')
+
+plt.axvline(forecast_time, color='grey', linestyle='--', linewidth=1, alpha=0.8)
+plt.title('48-Hour SOC Observation & 1-Hour Forecast\n', fontsize=14, fontweight='bold')
+plt.xlabel('Timestamp', fontsize=12, labelpad=10)
+plt.ylabel('State of Charge (%)', fontsize=12, labelpad=10)
+plt.grid(True, which='both', linestyle='--', alpha=0.4)
+plt.legend(loc='upper right', framealpha=0.95)
+plt.tight_layout()
+plt.show()
+
+print(f"{forecast_value:.2f}")
+
+import time
+import pandas as pd
+import firebase_admin
+from firebase_admin import credentials
+from firebase_admin import db
+
+SERVICE_ACCOUNT_PATH = "C:/Users/DELL/Downloads/PFA/product-84441-firebase-adminsdk.json"
+DATABASE_URL = "https://product-84441-default-rtdb.europe-west1.firebasedatabase.app/"
+INDEX_FILE = "last_index.txt"  # File to track last sent index
+
+# Only initialize the app if it hasn't been initialized before
+if not firebase_admin._apps:
+    cred = credentials.Certificate(SERVICE_ACCOUNT_PATH)
+    firebase_admin.initialize_app(cred, {"databaseURL": DATABASE_URL})
+
+# Load data
+data = pd.read_csv("ev_battery_charging_data.csv")
+
+# 4. Créer la colonne SoH
+data['SoH'] = 100 - data['Degradation Rate (%)']
+
+columns_required = ["SOC (%)", "Voltage (V)", "Current (A)", "Battery Temp (°C)", "Charging Cycles","Charging Duration (min)","Battery Type", "SoH"]
+filtered_data = data[columns_required]
+
+def get_next_index():
+    try:
+        with open(INDEX_FILE, "r") as f:
+            last_index = int(f.read().strip())
+    except (FileNotFoundError, ValueError):
+        last_index = -1  # Start from 0 if file doesn't exist or is invalid
+    
+    next_index = last_index + 1
+    
+    # Reset to 0 if we reach the end of the dataset
+    if next_index >= len(filtered_data):
+        next_index = 0
+        print("Resetting to first row - reached end of dataset")
+    
+    return next_index
+
+def update_index(new_index):
+    with open(INDEX_FILE, "w") as f:
+        f.write(str(new_index))
+
+    
+ref = db.reference("battery-data")
+def send_data_to_firebase(row, forecast_value, y_pred, rlu_cycles):
+    data_to_send = {
+        "SOC": round(row["SOC (%)"], 2),
+        "Voltage": round(row["Voltage (V)"], 2),
+        "Current": round(row["Current (A)"], 2),
+        "BatteryTemp": round(row["Battery Temp (°C)"], 2), 
+        "ChargingDuration": round(row["Charging Duration (min)"], 2), 
+        "BatteryType": row["Battery Type"],
+        "ChargingCycles": int(row["Charging Cycles"]),
+        "SOH": round(row['SoH'], 2),      
+        "Forecast": {
+            "SOC_1h": round(float(f"{forecast_value:.2f}"),2),   
+            'SOH_1h': round(float(y_pred), 2),
+            'RUL': int(float(rlu_cycles)),            
+        }
+}
+    ref.update(data_to_send)
+
+# for index, row in filtered_data.iterrows():
+#    send_data_to_firebase(row)
+ #   print(f"Data sent at index {index}: {row.to_dict()}")
+  #  time.sleep(3600)  # Wait for 1 hour before next send
+
+
+# Get the last row of the dataset
+#last_row = filtered_data.iloc[-1]
+
+# Main execution
+current_index = get_next_index()
+row_to_send = filtered_data.iloc[current_index]
+
+send_data_to_firebase(row_to_send, forecast_value,  y_pred, rlu_cycles)
+update_index(current_index)  # Now properly updates the index file
+print(f"Last row sent: {row_to_send.to_dict()}")
+
